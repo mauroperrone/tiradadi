@@ -1,14 +1,19 @@
 // Tiradadi — service worker
-// L'app (index.html + icone) vive nella cache del telefono e si apre SEMPRE da lì:
-// senza rete, con rete lentissima o con rete buona. La copia di index.html viene
-// aggiornata in background a ogni apertura e vale dall'apertura successiva.
-// Aumenta VERSION quando cambi icone, manifest o questo file.
-const VERSION = 'v3';
+// Tutta l'app vive nella cache del telefono e si apre SEMPRE da lì: senza rete, con rete
+// lenta o con rete buona. Gli aggiornamenti arrivano solo cambiando VERSION: alla prima
+// apertura online il telefono scarica la nuova versione completa e la usa dall'apertura dopo.
+// >>> Aumenta VERSION a ogni modifica di qualunque file dell'app. <<<
+const VERSION = 'v4';
 const CACHE = 'tiradadi-' + VERSION;
 const SCOPE = self.registration.scope; // es. https://mauroperrone.github.io/tiradadi/
 const SHELL = new URL('index.html', SCOPE).href;
 const ASSETS = [
   'index.html',
+  'app.css',
+  'app.js',
+  'fonts/cinzel-700.woff2',
+  'fonts/alegreya-sans-400.woff2',
+  'fonts/alegreya-sans-700.woff2',
   'manifest.webmanifest',
   'favicon.png',
   'apple-touch-icon.png',
@@ -17,7 +22,7 @@ const ASSETS = [
   'icon-maskable-512.png'
 ].map((p) => new URL(p, SCOPE).href);
 
-// Safari rifiuta di mostrare una pagina presa dalla cache se era arrivata dopo un redirect:
+// Safari rifiuta una pagina presa dalla cache se era arrivata dopo un redirect:
 // in quel caso salviamo una copia "pulita" della risposta.
 async function clean(res) {
   if (!res.redirected) return res;
@@ -58,10 +63,10 @@ const OFFLINE_PAGE =
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
+  // Solo i file dell'app: le chiamate ad Anthropic (importazione da foto) passano direttamente in rete.
   if (req.method !== 'GET' || !req.url.startsWith(SCOPE)) return;
 
   if (req.mode === 'navigate') {
-    // Ogni apertura dell'app riceve subito la copia salvata, senza aspettare la rete.
     event.respondWith((async () => {
       const cache = await caches.open(CACHE);
       const cached = await cache.match(SHELL);
@@ -72,8 +77,6 @@ self.addEventListener('fetch', (event) => {
         return new Response(OFFLINE_PAGE, { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
       }
     })());
-    // Aggiornamento in background, registrato subito (Safari non accetta waitUntil chiamato più tardi).
-    event.waitUntil(caches.open(CACHE).then((cache) => fetchAndStore(cache, SHELL)).catch(() => {}));
     return;
   }
 

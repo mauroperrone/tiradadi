@@ -1,10 +1,17 @@
 # Tiradadi
 
-Dice roller per D&D 5e, installabile come app (PWA) e utilizzabile offline.
+Dice roller e scheda personaggio per D&D 5e, installabile come app (PWA) e utilizzabile offline.
 
+## Funzioni
 - Pool di dadi d4–d100, modificatore, notazione tipo `2d6+3`, `4d6kh3`, `4d6dl1`, `d%`
-- Vantaggio / svantaggio sui d20, danni critici, statistiche 4d6 ×6
-- Tiri rapidi salvati e storico (salvati nel browser del dispositivo)
+- Vantaggio / svantaggio sui d20, danni critici, statistiche 4d6 ×6, tiri rapidi, storico
+- **Scheda personaggio**: prove di caratteristica, tiri salvezza, abilità, iniziativa e attacchi con i bonus calcolati
+  (competenza, maestria, metà competenza) oppure scritti a mano quando la scheda ha bonus extra
+- **Importazione da foto**: Claude legge la scheda, anche scritta a mano, e la compila; si controlla e si salva.
+  Serve la connessione e una chiave API Anthropic, salvata solo sul telefono
+- Import/export JSON delle schede
+
+I dati (storico, tiri rapidi, schede, chiave API) restano nel browser del dispositivo.
 
 ## Installazione
 Apri la pagina GitHub Pages del repo, poi:
@@ -14,5 +21,5 @@ Apri la pagina GitHub Pages del repo, poi:
 Aprila una volta online finché in alto compare "pronto offline".
 
 ## Aggiornare
-- `index.html` si aggiorna da solo: l'app scarica la nuova versione in background e la mostra dall'apertura successiva.
-- Se cambi icone, manifest o `sw.js`, alza `VERSION` in `sw.js`.
+A ogni modifica di un file dell'app alza `VERSION` in `sw.js`: alla prima apertura online il telefono
+scarica la nuova versione e la usa dall'apertura successiva.

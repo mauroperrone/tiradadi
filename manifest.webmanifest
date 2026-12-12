@@ -1,7 +1,7 @@
 {
   "name": "Tiradadi",
   "short_name": "Tiradadi",
-  "description": "Dice roller per D&D 5e che funziona anche offline",
+  "description": "Dice roller e scheda personaggio per D&D 5e, funziona anche offline",
   "lang": "it",
   "id": "./",
   "start_url": "./",
