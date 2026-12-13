@@ -3,7 +3,7 @@
 // lenta o con rete buona. Gli aggiornamenti arrivano solo cambiando VERSION: alla prima
 // apertura online il telefono scarica la nuova versione completa e la usa dall'apertura dopo.
 // >>> Aumenta VERSION a ogni modifica di qualunque file dell'app. <<<
-const VERSION = 'v4';
+const VERSION = 'v5';
 const CACHE = 'tiradadi-' + VERSION;
 const SCOPE = self.registration.scope; // es. https://mauroperrone.github.io/tiradadi/
 const SHELL = new URL('index.html', SCOPE).href;

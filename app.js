@@ -1026,20 +1026,53 @@
   }
 
   /* =====================================================================
-     Importazione da foto: Claude legge la scheda (serve la rete)
+     Importazione da foto: un modello con visione legge la scheda (serve la rete).
+     Servizi: Groq (gratis con limiti) oppure Anthropic Claude (più preciso, a pagamento).
+     Le chiavi restano solo su questo dispositivo, mai nel codice.
      ===================================================================== */
-  const API_URL = 'https://api.anthropic.com/v1/messages';
-  const API_VERSION = '2026-10-21';
-  const MODELS = [
+  const KEY_PROVIDER = 'tiradadi.provider.v1';
+  const KEY_GROQKEY = 'tiradadi.groqkey.v1';
+  const KEY_GROQMODEL = 'tiradadi.groqmodel.v1';
+
+  const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
+  const ANTHROPIC_VERSION = '2026-10-21';
+  const ANTHROPIC_MODELS = [
     ['claude-sonnet-5-5', 'Sonnet 5.5 · più preciso (consigliato)'],
     ['claude-haiku-5-5', 'Haiku 5.5 · più economico']
   ];
-  const DEFAULT_MODEL = MODELS[0][0];
-  const MAX_PAGES = 4;
-  const MAX_EDGE = 2576; // lato lungo massimo letto dal modello senza ridurlo
+  const DEFAULT_ANTHROPIC_MODEL = ANTHROPIC_MODELS[0][0];
 
-  // Schema della risposta. Nessun campo "nullable": l'API ne accetta al massimo 16,
-  // quindi i numeri mancanti valgono 0 e i bonus sono testi come "+5".
+  const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
+  const DEFAULT_GROQ_MODEL = 'qwen/qwen3.8-27b'; // modello Groq con visione e output JSON strict
+
+  const PROVIDERS = {
+    groq: {
+      label: 'Groq · gratis con limiti giornalieri',
+      keyStore: KEY_GROQKEY,
+      keyPlaceholder: 'gsk_…',
+      keyUrl: 'https://console.groq.com/keys',
+      keyUrlText: 'console.groq.com/keys',
+      keyNote: ' Il piano gratuito ha un limite di richieste al giorno.',
+      maxPages: 3,
+      maxEdge: 2048
+    },
+    anthropic: {
+      label: 'Anthropic Claude · più preciso, a pagamento',
+      keyStore: KEY_APIKEY,
+      keyPlaceholder: 'sk-ant-…',
+      keyUrl: 'https://platform.claude.com/',
+      keyUrlText: 'platform.claude.com',
+      keyNote: ' (sezione API keys). Costo indicativo: qualche centesimo per scheda.',
+      maxPages: 4,
+      maxEdge: 2576
+    }
+  };
+  const MAX_PAGES = 4;
+  const currentProvider = () => { const p = store.get(KEY_PROVIDER, 'groq'); return hasOwn(PROVIDERS, p) ? p : 'groq'; };
+
+  // Schema della risposta. Nessun campo "nullable" (Anthropic ne accetta al massimo 16):
+  // i numeri mancanti valgono 0 e i bonus sono testi come "+5". Tutti i campi sono
+  // obbligatori e senza proprietà extra, come richiede anche la modalità strict di Groq.
   const intD = (d) => ({ type: 'integer', description: d });
   const strD = (d) => ({ type: 'string', description: d });
   function obj(props, description) {
@@ -1082,16 +1115,17 @@
 
   const PROMPT = [
     'Le immagini sono foto di UNA scheda personaggio di Dungeons & Dragons 5ª edizione (anche su più pagine), stampata o scritta a mano, in italiano o in inglese.',
-    'Trascrivila nello schema richiesto seguendo queste regole:',
+    'Trascrivila nello schema JSON richiesto seguendo queste regole:',
     '- Riporta solo ciò che è scritto, senza inventare. Numero mancante o illeggibile: 0. Testo mancante: "".',
     '- scores sono i PUNTEGGI di caratteristica (es. 16), non i modificatori (es. +3).',
     '- Per tiri salvezza e abilità: un pallino pieno, una crocetta o un segno accanto alla voce indica competenza; un doppio segno o la dicitura maestria/expertise indica expertise; metà competenza (es. «Factotum», «Jack of all Trades») indica half. written_bonus è il totale scritto accanto alla voce, con il segno.',
     '- Le abilità possono avere il nome italiano o inglese: abbinale usando la descrizione di ogni campo.',
     '- attacks: armi e attacchi dalla sezione Attacchi. damage in notazione dadi senza spazi (es. "1d8+3"); se il modificatore ai danni è scritto a parte, includilo nell\'espressione.',
-    '- reading_notes: elenco breve dei valori incerti; "" se tutto è chiaro.'
+    '- reading_notes: elenco breve dei valori incerti; "" se tutto è chiaro.',
+    'Rispondi solo con il JSON.'
   ].join('\n');
 
-  async function prepareImage(file) {
+  async function prepareImage(file, maxEdge) {
     const url = URL.createObjectURL(file);
     try {
       const img = new Image();
@@ -1102,7 +1136,7 @@
       });
       let w = img.naturalWidth, hgt = img.naturalHeight;
       if (!w || !hgt) throw new Error('Una delle foto risulta vuota.');
-      const s = Math.min(1, MAX_EDGE / Math.max(w, hgt));
+      const s = Math.min(1, maxEdge / Math.max(w, hgt));
       w = Math.round(w * s);
       hgt = Math.round(hgt * s);
       const cv = document.createElement('canvas');
@@ -1118,60 +1152,103 @@
     }
   }
 
-  function apiErrorMessage(status, data) {
+  // POST JSON con timeout e messaggi d'errore comprensibili.
+  async function postJson(url, headers, body, serviceName, errorText) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 180000);
+    try {
+      let res;
+      try {
+        res = await fetch(url, { method: 'POST', signal: ctrl.signal, headers, body: JSON.stringify(body) });
+      } catch (e) {
+        if (e.name === 'AbortError') throw new Error('Nessuna risposta da ' + serviceName + ' dopo 3 minuti. Controlla la connessione e riprova.');
+        throw new Error('Non riesco a contattare ' + serviceName + '. Controlla la connessione. Se la rete funziona, ' + serviceName +
+          ' potrebbe rifiutare le richieste fatte direttamente dal browser: in quel caso usa l\'altro servizio.');
+      }
+      let data = null;
+      try { data = await res.json(); } catch (e) { /* risposta non JSON */ }
+      if (!res.ok) throw new Error(errorText(res.status, data));
+      if (!data) throw new Error('Risposta vuota da ' + serviceName + '. Riprova.');
+      return data;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Estrae il JSON anche se il modello lo circonda di ragionamento (<think>) o di ```.
+  function parseJsonLoose(text) {
+    const t = String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/```(?:json)?/gi, '');
+    const a = t.indexOf('{');
+    const b = t.lastIndexOf('}');
+    if (a < 0 || b <= a) throw new Error('La risposta non contiene la scheda. Riprova.');
+    try { return JSON.parse(t.slice(a, b + 1)); } catch (e) { throw new Error('La risposta non è leggibile. Riprova.'); }
+  }
+
+  function anthropicError(status, data) {
     const msg = data && data.error && data.error.message ? data.error.message : '';
-    if (status === 401) return 'Chiave API non valida. Controllala nelle impostazioni qui sopra.';
+    if (status === 401) return 'Chiave API Anthropic non valida. Controllala qui sopra.';
     if (status === 403) return 'La chiave non ha accesso a questo modello. ' + msg;
     if (status === 413) return 'Le foto sono troppo pesanti. Usane meno.';
     if (status === 429) return 'Limite di richieste raggiunto. Riprova tra un minuto. ' + msg;
     if (status === 529 || status >= 500) return 'Il servizio di Anthropic è sovraccarico. Riprova tra un minuto.';
     if (status === 400 && /credit/i.test(msg)) return 'Credito API esaurito: ricaricalo su platform.claude.com.';
-    return 'Errore ' + status + (msg ? ': ' + msg : '');
+    return 'Errore Anthropic ' + status + (msg ? ': ' + msg : '');
   }
 
-  async function callClaude(images, key, model) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 180000);
-    const body = {
+  function groqError(status, data) {
+    const err = (data && data.error) || {};
+    const msg = err.message || '';
+    if (status === 401) return 'Chiave Groq non valida. Controllala qui sopra.';
+    if (status === 404 || err.code === 'model_not_found') return 'Groq non trova il modello indicato. I modelli con visione su Groq cambiano spesso: controlla il nome nella sezione Modello. ' + msg;
+    if (status === 413) return 'Le foto sono troppo pesanti per Groq. Usane meno.';
+    if (status === 429) return 'Limite del piano Groq raggiunto. Riprova più tardi o usa Anthropic. ' + msg;
+    if (status >= 500) return 'Groq è sovraccarico o non disponibile. Riprova tra un minuto.';
+    if (status === 400 && /json|schema/i.test(msg)) return 'Groq non è riuscito a scrivere la scheda nel formato richiesto. Riprova, oppure usa Anthropic. ' + msg;
+    return 'Errore Groq ' + status + (msg ? ': ' + msg : '');
+  }
+
+  async function callAnthropic(images, key, model) {
+    const data = await postJson(ANTHROPIC_URL, {
+      'content-type': 'application/json',
+      'x-api-key': key,
+      'anthropic-version': ANTHROPIC_VERSION,
+      'anthropic-dangerous-direct-browser-access': 'true'
+    }, {
       model,
       max_tokens: 16000,
       messages: [{
         role: 'user',
-        content: images.map((data) => ({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } }))
+        content: images.map((data64) => ({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: data64 } }))
           .concat([{ type: 'text', text: PROMPT }])
       }],
       output_config: { format: { type: 'json_schema', schema: SHEET_SCHEMA } }
-    };
-    try {
-      let res;
-      try {
-        res = await fetch(API_URL, {
-          method: 'POST',
-          signal: ctrl.signal,
-          headers: {
-            'content-type': 'application/json',
-            'x-api-key': key,
-            'anthropic-version': API_VERSION,
-            'anthropic-dangerous-direct-browser-access': 'true'
-          },
-          body: JSON.stringify(body)
-        });
-      } catch (e) {
-        if (e.name === 'AbortError') throw new Error('Nessuna risposta dopo 3 minuti. Controlla la connessione e riprova.');
-        throw new Error('Non riesco a contattare Anthropic. Controlla la connessione e riprova.');
-      }
-      let data = null;
-      try { data = await res.json(); } catch (e) { /* risposta non JSON */ }
-      if (!res.ok) throw new Error(apiErrorMessage(res.status, data));
-      if (!data) throw new Error('Risposta vuota da Anthropic. Riprova.');
-      if (data.stop_reason === 'refusal') throw new Error('Claude non ha elaborato queste immagini. Prova con foto diverse.');
-      if (data.stop_reason === 'max_tokens') throw new Error('La risposta è stata interrotta perché troppo lunga. Riprova con meno pagine.');
-      const block = (data.content || []).find((b) => b.type === 'text');
-      if (!block) throw new Error('Claude non ha restituito la scheda. Riprova.');
-      try { return JSON.parse(block.text); } catch (e) { throw new Error('La risposta di Claude non è leggibile. Riprova.'); }
-    } finally {
-      clearTimeout(timer);
-    }
+    }, 'Anthropic', anthropicError);
+    if (data.stop_reason === 'refusal') throw new Error('Claude non ha elaborato queste immagini. Prova con foto diverse.');
+    if (data.stop_reason === 'max_tokens') throw new Error('La risposta è stata interrotta perché troppo lunga. Riprova con meno pagine.');
+    const block = (data.content || []).find((b) => b.type === 'text');
+    if (!block) throw new Error('Claude non ha restituito la scheda. Riprova.');
+    return parseJsonLoose(block.text);
+  }
+
+  async function callGroq(images, key, model) {
+    const data = await postJson(GROQ_URL, {
+      'content-type': 'application/json',
+      authorization: 'Bearer ' + key
+    }, {
+      model,
+      temperature: 0.2,
+      max_completion_tokens: 8192,
+      messages: [{
+        role: 'user',
+        content: images.map((data64) => ({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + data64 } }))
+          .concat([{ type: 'text', text: PROMPT }])
+      }],
+      response_format: { type: 'json_schema', json_schema: { name: 'scheda_personaggio', strict: true, schema: SHEET_SCHEMA } }
+    }, 'Groq', groqError);
+    const choice = data.choices && data.choices[0];
+    if (!choice || !choice.message) throw new Error('Groq non ha restituito la scheda. Riprova.');
+    if (choice.finish_reason === 'length') throw new Error('La risposta di Groq è stata interrotta perché troppo lunga. Riprova con meno pagine.');
+    return parseJsonLoose(choice.message.content);
   }
 
   function parseBonus(v) {
@@ -1187,7 +1264,7 @@
   }
   const PROF_FROM_API = { none: 'none', half: 'half', proficient: 'prof', expertise: 'expert' };
 
-  // Converte la lettura di Claude in un personaggio. I totali scritti diventano valori "a mano"
+  // Converte la lettura del modello in un personaggio. I totali scritti diventano valori "a mano"
   // solo se diversi dal calcolo automatico (es. bonus da oggetti magici).
   function fromExtraction(x) {
     if (!x || typeof x !== 'object') throw new Error('Risposta in un formato inatteso.');
@@ -1231,33 +1308,51 @@
   }
 
   function renderImport() {
-    const savedKey = store.get(KEY_APIKEY, '');
-    const model = store.get(KEY_MODEL, DEFAULT_MODEL);
+    const prov = currentProvider();
+    const P = PROVIDERS[prov];
+    const savedKey = store.get(P.keyStore, '');
     const online = navigator.onLine !== false;
+    const tooMany = importFiles.length > P.maxPages;
     const wrap = h('div', { class: 'form' });
 
     const readBtn = h('button', { class: 'btn primary', type: 'button' }, 'Leggi la scheda');
     const keyInp = h('input', {
       class: 'inp', type: 'password', id: 'apiKey', autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off',
-      spellcheck: 'false', placeholder: 'sk-ant-…', value: savedKey
+      spellcheck: 'false', placeholder: P.keyPlaceholder, value: savedKey
     });
-    const refreshBtn = () => { readBtn.disabled = importBusy || !online || !importFiles.length || !keyInp.value.trim(); };
-    keyInp.addEventListener('input', () => { store.set(KEY_APIKEY, keyInp.value.trim()); refreshBtn(); });
-    const modelSel = h('select', { class: 'select', id: 'apiModel', onchange: (e) => store.set(KEY_MODEL, e.target.value) },
-      MODELS.map(([v, label]) => h('option', { value: v, selected: v === model }, label)));
+    const refreshBtn = () => { readBtn.disabled = importBusy || !online || tooMany || !importFiles.length || !keyInp.value.trim(); };
+    keyInp.addEventListener('input', () => { store.set(P.keyStore, keyInp.value.trim()); refreshBtn(); });
+
+    let modelCtl;
+    if (prov === 'groq') {
+      modelCtl = h('input', {
+        class: 'inp', id: 'apiModel', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
+        value: store.get(KEY_GROQMODEL, '') || DEFAULT_GROQ_MODEL, placeholder: DEFAULT_GROQ_MODEL
+      });
+      modelCtl.addEventListener('input', () => store.set(KEY_GROQMODEL, modelCtl.value.trim()));
+    } else {
+      const m = store.get(KEY_MODEL, DEFAULT_ANTHROPIC_MODEL);
+      modelCtl = h('select', { class: 'select', id: 'apiModel', onchange: (e) => store.set(KEY_MODEL, e.target.value) },
+        ANTHROPIC_MODELS.map(([v, label]) => h('option', { value: v, selected: v === m }, label)));
+    }
 
     wrap.appendChild(h('h2', { class: 'sec-title' }, 'Importa la scheda da foto'));
-    wrap.appendChild(h('p', { class: 'muted' }, 'Fotografa la scheda, anche scritta a mano: una foto per pagina, dritta e ben illuminata. Claude legge i valori, tu li controlli e salvi. La connessione serve solo per questo passaggio.'));
+    wrap.appendChild(h('p', { class: 'muted' }, 'Fotografa la scheda, anche scritta a mano: una foto per pagina, dritta e ben illuminata. Il modello legge i valori, tu li controlli e salvi. La connessione serve solo per questo passaggio.'));
     if (!online) wrap.appendChild(h('p', { class: 'note warn' }, 'Sei offline: per leggere la foto serve la connessione. I tiri dalla scheda funzionano anche offline.'));
 
-    wrap.appendChild(h('details', { class: 'card', open: !savedKey },
-      h('summary', null, savedKey ? 'Chiave API salvata su questo telefono' : 'Imposta la chiave API di Anthropic'),
-      field('Chiave API', keyInp),
-      field('Modello', modelSel),
-      h('p', { class: 'muted' }, 'La chiave resta solo su questo telefono e viene inviata direttamente ad Anthropic. Si crea su ',
-        h('a', { href: 'https://platform.claude.com/', target: '_blank', rel: 'noopener' }, 'platform.claude.com'),
-        ' nella sezione API keys. Costo indicativo: qualche centesimo per scheda.'),
-      savedKey ? h('button', { class: 'btn danger small', type: 'button', onclick: () => { store.set(KEY_APIKEY, ''); renderSheet(); } }, 'Rimuovi la chiave') : null));
+    wrap.appendChild(h('div', { class: 'card' },
+      field('Servizio che legge la foto', h('select', {
+        class: 'select', id: 'apiProvider', disabled: importBusy,
+        onchange: (e) => { store.set(KEY_PROVIDER, e.target.value); importError = ''; renderSheet(); }
+      }, Object.entries(PROVIDERS).map(([k, v]) => h('option', { value: k, selected: k === prov }, v.label)))),
+      h('details', { open: !savedKey },
+        h('summary', null, savedKey ? 'Chiave e modello (chiave salvata su questo dispositivo)' : 'Inserisci la chiave API'),
+        h('div', { class: 'form', style: 'margin-top:10px' },
+          field('Chiave API', keyInp),
+          field('Modello', modelCtl),
+          h('p', { class: 'muted' }, 'La chiave resta solo su questo dispositivo e va direttamente al servizio scelto. Si crea su ',
+            h('a', { href: P.keyUrl, target: '_blank', rel: 'noopener' }, P.keyUrlText), P.keyNote),
+          savedKey ? h('button', { class: 'btn danger small', type: 'button', onclick: () => { store.set(P.keyStore, ''); renderSheet(); } }, 'Rimuovi la chiave') : null))));
 
     const fileInp = h('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': 'Scatta o scegli le foto della scheda' });
     fileInp.addEventListener('change', () => {
@@ -1268,22 +1363,22 @@
       importError = '';
       renderSheet();
     });
-    const photos = h('div', { class: 'card' },
-      h('h3', { class: 'sec-title' }, 'Foto (' + importFiles.length + '/' + MAX_PAGES + ')'),
+    wrap.appendChild(h('div', { class: 'card' },
+      h('h3', { class: 'sec-title' }, 'Foto (' + importFiles.length + '/' + P.maxPages + ')'),
       importFiles.length ? h('div', { class: 'thumbs' }, importFiles.map((f, i) => h('div', { class: 'thumb' },
         h('img', { src: f.url, alt: 'Pagina ' + (i + 1) }),
         h('button', {
           type: 'button', 'aria-label': 'Togli la pagina ' + (i + 1), disabled: importBusy,
           onclick: () => { URL.revokeObjectURL(f.url); importFiles.splice(i, 1); renderSheet(); }
         }, '×')))) : null,
-      importFiles.length < MAX_PAGES ? h('label', { class: 'btn file-btn' + (importBusy ? ' disabled' : '') },
-        importFiles.length ? 'Aggiungi un\'altra pagina' : 'Scatta o scegli le foto', fileInp) : null);
-    wrap.appendChild(photos);
+      tooMany ? h('p', { class: 'note warn' }, 'Con questo servizio puoi inviare al massimo ' + P.maxPages + ' foto: togline ' + (importFiles.length - P.maxPages) + '.') : null,
+      importFiles.length < P.maxPages ? h('label', { class: 'btn file-btn' + (importBusy ? ' disabled' : '') },
+        importFiles.length ? 'Aggiungi un\'altra pagina' : 'Scatta o scegli le foto', fileInp) : null));
 
     if (importBusy) wrap.appendChild(h('p', { class: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), h('span', { id: 'importStatusText' }, 'Lettura in corso…')));
     if (importError) wrap.appendChild(h('p', { class: 'note warn', role: 'alert' }, importError));
 
-    readBtn.addEventListener('click', () => runImport(keyInp.value.trim(), modelSel.value));
+    readBtn.addEventListener('click', () => runImport(prov, keyInp.value.trim(), modelCtl.value.trim()));
     refreshBtn();
     wrap.appendChild(h('div', { class: 'btn-row' }, readBtn,
       h('button', {
@@ -1294,22 +1389,24 @@
     return wrap;
   }
 
-  async function runImport(key, model) {
-    if (importBusy || !key || !importFiles.length) return;
-    store.set(KEY_APIKEY, key);
-    store.set(KEY_MODEL, model);
+  async function runImport(prov, key, model) {
+    const P = PROVIDERS[prov];
+    if (importBusy || !P || !key || !importFiles.length || importFiles.length > P.maxPages) return;
+    store.set(P.keyStore, key);
     importBusy = true;
     importError = '';
     renderSheet();
     const started = Date.now();
     const tick = setInterval(() => {
       const t = $('importStatusText');
-      if (t) t.textContent = 'Lettura in corso… ' + Math.round((Date.now() - started) / 1000) + ' s (di solito 20–60 s)';
+      if (t) t.textContent = 'Lettura in corso… ' + Math.round((Date.now() - started) / 1000) + ' s (di solito meno di un minuto)';
     }, 1000);
     try {
       const images = [];
-      for (const f of importFiles) images.push(await prepareImage(f.file));
-      const data = await callClaude(images, key, model);
+      for (const f of importFiles) images.push(await prepareImage(f.file, P.maxEdge));
+      const data = prov === 'groq'
+        ? await callGroq(images, key, model || DEFAULT_GROQ_MODEL)
+        : await callAnthropic(images, key, model || DEFAULT_ANTHROPIC_MODEL);
       const char = fromExtraction(data);
       const notes = str(data.reading_notes, 600);
       clearImportFiles();
