@@ -1027,12 +1027,12 @@
 
   /* =====================================================================
      Importazione da foto: un modello con visione legge la scheda (serve la rete).
-     Servizi: Groq (gratis con limiti) oppure Anthropic Claude (più preciso, a pagamento).
+     Servizi: Google Gemini (gratis con limiti) oppure Anthropic Claude (più preciso, a pagamento).
      Le chiavi restano solo su questo dispositivo, mai nel codice.
      ===================================================================== */
   const KEY_PROVIDER = 'tiradadi.provider.v1';
-  const KEY_GROQKEY = 'tiradadi.groqkey.v1';
-  const KEY_GROQMODEL = 'tiradadi.groqmodel.v1';
+  const KEY_GEMINIKEY = 'tiradadi.geminikey.v1';
+  const KEY_GEMINIMODEL = 'tiradadi.geminimodel.v1';
 
   const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
   const ANTHROPIC_VERSION = '2026-10-21';
@@ -1042,19 +1042,19 @@
   ];
   const DEFAULT_ANTHROPIC_MODEL = ANTHROPIC_MODELS[0][0];
 
-  const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
-  const DEFAULT_GROQ_MODEL = 'qwen/qwen3.8-27b'; // modello Groq con visione e output JSON strict
+  const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
+  const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash'; // piano gratuito, con visione e output JSON
 
   const PROVIDERS = {
-    groq: {
-      label: 'Groq · gratis con limiti giornalieri',
-      keyStore: KEY_GROQKEY,
-      keyPlaceholder: 'gsk_…',
-      keyUrl: 'https://console.groq.com/keys',
-      keyUrlText: 'console.groq.com/keys',
-      keyNote: ' Il piano gratuito ha un limite di richieste al giorno.',
-      maxPages: 3,
-      maxEdge: 2048
+    gemini: {
+      label: 'Google Gemini · gratis con limiti giornalieri',
+      keyStore: KEY_GEMINIKEY,
+      keyPlaceholder: 'AIza…',
+      keyUrl: 'https://aistudio.google.com/app/apikey',
+      keyUrlText: 'aistudio.google.com',
+      keyNote: ' (Get API key). Il piano gratuito ha limiti giornalieri e Google può usare i dati inviati per migliorare i suoi prodotti.',
+      maxPages: 4,
+      maxEdge: 2576
     },
     anthropic: {
       label: 'Anthropic Claude · più preciso, a pagamento',
@@ -1068,11 +1068,11 @@
     }
   };
   const MAX_PAGES = 4;
-  const currentProvider = () => { const p = store.get(KEY_PROVIDER, 'groq'); return hasOwn(PROVIDERS, p) ? p : 'groq'; };
+  const currentProvider = () => { const p = store.get(KEY_PROVIDER, 'gemini'); return hasOwn(PROVIDERS, p) ? p : 'gemini'; };
 
   // Schema della risposta. Nessun campo "nullable" (Anthropic ne accetta al massimo 16):
   // i numeri mancanti valgono 0 e i bonus sono testi come "+5". Tutti i campi sono
-  // obbligatori e senza proprietà extra, come richiede anche la modalità strict di Groq.
+  // obbligatori e senza proprietà extra: lo schema va bene sia per Anthropic sia per Gemini.
   const intD = (d) => ({ type: 'integer', description: d });
   const strD = (d) => ({ type: 'string', description: d });
   function obj(props, description) {
@@ -1195,16 +1195,15 @@
     return 'Errore Anthropic ' + status + (msg ? ': ' + msg : '');
   }
 
-  function groqError(status, data) {
+  function geminiError(status, data) {
     const err = (data && data.error) || {};
     const msg = err.message || '';
-    if (status === 401) return 'Chiave Groq non valida. Controllala qui sopra.';
-    if (status === 404 || err.code === 'model_not_found') return 'Groq non trova il modello indicato. I modelli con visione su Groq cambiano spesso: controlla il nome nella sezione Modello. ' + msg;
-    if (status === 413) return 'Le foto sono troppo pesanti per Groq. Usane meno.';
-    if (status === 429) return 'Limite del piano Groq raggiunto. Riprova più tardi o usa Anthropic. ' + msg;
-    if (status >= 500) return 'Groq è sovraccarico o non disponibile. Riprova tra un minuto.';
-    if (status === 400 && /json|schema/i.test(msg)) return 'Groq non è riuscito a scrivere la scheda nel formato richiesto. Riprova, oppure usa Anthropic. ' + msg;
-    return 'Errore Groq ' + status + (msg ? ': ' + msg : '');
+    if (status === 401 || /api key not valid|API_KEY_INVALID/i.test(msg)) return 'Chiave Gemini non valida. Controllala qui sopra.';
+    if (status === 403) return 'La chiave Gemini non è abilitata per questa richiesta. ' + msg;
+    if (status === 404) return 'Gemini non trova il modello indicato: controlla il nome nella sezione Modello (es. ' + DEFAULT_GEMINI_MODEL + '). ' + msg;
+    if (status === 429) return 'Limite gratuito di Gemini raggiunto. Il limite giornaliero si azzera alle 9 ora italiana: riprova più tardi o usa Anthropic.';
+    if (status >= 500) return 'Gemini è sovraccarico o non disponibile. Riprova tra un minuto.';
+    return 'Errore Gemini ' + status + (msg ? ': ' + msg : '');
   }
 
   async function callAnthropic(images, key, model) {
@@ -1230,25 +1229,24 @@
     return parseJsonLoose(block.text);
   }
 
-  async function callGroq(images, key, model) {
-    const data = await postJson(GROQ_URL, {
+  async function callGemini(images, key, model) {
+    const data = await postJson(GEMINI_BASE + encodeURIComponent(model) + ':generateContent', {
       'content-type': 'application/json',
-      authorization: 'Bearer ' + key
+      'x-goog-api-key': key
     }, {
-      model,
-      temperature: 0.2,
-      max_completion_tokens: 8192,
-      messages: [{
+      contents: [{
         role: 'user',
-        content: images.map((data64) => ({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + data64 } }))
-          .concat([{ type: 'text', text: PROMPT }])
+        parts: images.map((data64) => ({ inlineData: { mimeType: 'image/jpeg', data: data64 } })).concat([{ text: PROMPT }])
       }],
-      response_format: { type: 'json_schema', json_schema: { name: 'scheda_personaggio', strict: true, schema: SHEET_SCHEMA } }
-    }, 'Groq', groqError);
-    const choice = data.choices && data.choices[0];
-    if (!choice || !choice.message) throw new Error('Groq non ha restituito la scheda. Riprova.');
-    if (choice.finish_reason === 'length') throw new Error('La risposta di Groq è stata interrotta perché troppo lunga. Riprova con meno pagine.');
-    return parseJsonLoose(choice.message.content);
+      generationConfig: { temperature: 0.2, responseMimeType: 'application/json', responseJsonSchema: SHEET_SCHEMA }
+    }, 'Gemini', geminiError);
+    if (data.promptFeedback && data.promptFeedback.blockReason) throw new Error('Gemini ha rifiutato le immagini (' + data.promptFeedback.blockReason + '). Prova con foto diverse.');
+    const cand = data.candidates && data.candidates[0];
+    if (!cand) throw new Error('Gemini non ha restituito la scheda. Riprova.');
+    if (cand.finishReason === 'MAX_TOKENS') throw new Error('La risposta di Gemini è stata interrotta perché troppo lunga. Riprova con meno pagine.');
+    const text = ((cand.content && cand.content.parts) || []).filter((p) => p.text && !p.thought).map((p) => p.text).join('');
+    if (!text) throw new Error('Gemini non ha restituito la scheda' + (cand.finishReason && cand.finishReason !== 'STOP' ? ' (' + cand.finishReason + ')' : '') + '. Riprova.');
+    return parseJsonLoose(text);
   }
 
   function parseBonus(v) {
@@ -1324,12 +1322,12 @@
     keyInp.addEventListener('input', () => { store.set(P.keyStore, keyInp.value.trim()); refreshBtn(); });
 
     let modelCtl;
-    if (prov === 'groq') {
+    if (prov === 'gemini') {
       modelCtl = h('input', {
         class: 'inp', id: 'apiModel', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
-        value: store.get(KEY_GROQMODEL, '') || DEFAULT_GROQ_MODEL, placeholder: DEFAULT_GROQ_MODEL
+        value: store.get(KEY_GEMINIMODEL, '') || DEFAULT_GEMINI_MODEL, placeholder: DEFAULT_GEMINI_MODEL
       });
-      modelCtl.addEventListener('input', () => store.set(KEY_GROQMODEL, modelCtl.value.trim()));
+      modelCtl.addEventListener('input', () => store.set(KEY_GEMINIMODEL, modelCtl.value.trim()));
     } else {
       const m = store.get(KEY_MODEL, DEFAULT_ANTHROPIC_MODEL);
       modelCtl = h('select', { class: 'select', id: 'apiModel', onchange: (e) => store.set(KEY_MODEL, e.target.value) },
@@ -1404,8 +1402,8 @@
     try {
       const images = [];
       for (const f of importFiles) images.push(await prepareImage(f.file, P.maxEdge));
-      const data = prov === 'groq'
-        ? await callGroq(images, key, model || DEFAULT_GROQ_MODEL)
+      const data = prov === 'gemini'
+        ? await callGemini(images, key, model || DEFAULT_GEMINI_MODEL)
         : await callAnthropic(images, key, model || DEFAULT_ANTHROPIC_MODEL);
       const char = fromExtraction(data);
       const notes = str(data.reading_notes, 600);

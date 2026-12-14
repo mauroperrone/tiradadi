@@ -9,7 +9,8 @@ Dice roller e scheda personaggio per D&D 5e, installabile come app (PWA) e utili
   (competenza, maestria, metà competenza) oppure scritti a mano quando la scheda ha bonus extra
 - **Importazione da foto**: un modello con visione legge la scheda, anche scritta a mano, e la compila;
   si controlla e si salva. Serve la connessione e una chiave API, salvata solo sul dispositivo:
-  - **Groq** (predefinito, piano gratuito con limiti): modello `qwen/qwen3.8-27b`, max 3 foto
+  - **Google Gemini** (predefinito, piano gratuito con limiti giornalieri): modello `gemini-3.8-flash`, max 4 foto.
+    Nel piano gratuito Google può usare i dati inviati per migliorare i suoi prodotti
   - **Anthropic Claude** (più preciso, a pagamento): Sonnet 5.5 o Haiku 5.5, max 4 foto
 - Import/export JSON delle schede
 
