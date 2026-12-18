@@ -1152,31 +1152,80 @@
     }
   }
 
-  // POST JSON con timeout e messaggi d'errore comprensibili.
-  async function postJson(url, headers, body, serviceName, errorText) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 180000);
+  // Invio con XMLHttpRequest: a differenza di fetch dice quanto è stato caricato, così si distingue
+  // un blocco nell'invio delle foto (rete del telefono) da un'attesa lunga della risposta (servizio).
+  const UPLOAD_STALL_MS = 60000;   // invio fermo, senza progressi, da un minuto
+  const RESPONSE_WAIT_MS = 300000; // attesa massima della risposta dopo l'invio completo: 5 minuti
+  function postJson(url, headers, body, serviceName, errorText, onPhase) {
     const payload = JSON.stringify(body);
-    try {
-      let res;
-      try {
-        res = await fetch(url, { method: 'POST', signal: ctrl.signal, headers, body: payload });
-      } catch (e) {
-        if (e.name === 'AbortError') throw new Error('Nessuna risposta da ' + serviceName + ' dopo 3 minuti. Controlla la connessione e riprova.');
-        const err = new Error('La richiesta a ' + serviceName + ' non è arrivata a destinazione. Tocca «Prova la connessione» qui sopra: ' +
-          'ti dice se il problema è la rete, la chiave o l\'invio delle foto. [Dettaglio tecnico: ' + e.name + ': ' + e.message +
-          ' · ' + (payload.length / 1048576).toFixed(1).replace('.', ',') + ' MB inviati · ' + (navigator.onLine === false ? 'offline' : 'online') + ']');
-        err.network = true;
-        throw err;
-      }
-      let data = null;
-      try { data = await res.json(); } catch (e) { /* risposta non JSON */ }
-      if (!res.ok) throw new Error(errorText(res.status, data));
-      if (!data) throw new Error('Risposta vuota da ' + serviceName + '. Riprova.');
-      return data;
-    } finally {
-      clearTimeout(timer);
-    }
+    const mbText = (payload.length / 1048576).toFixed(1).replace('.', ',') + ' MB';
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      const started = Date.now();
+      let lastProgress = started;
+      let sentAt = 0;
+      let pct = 0;
+      let gotProgress = false; // alcuni browser non segnalano l'avanzamento: in quel caso niente controllo di "invio fermo"
+      let settled = false;
+      const report = () => {
+        if (!onPhase || settled) return;
+        const now = Date.now();
+        if (sentAt) onPhase({ phase: 'wait', seconds: Math.round((now - sentAt) / 1000), mb: mbText });
+        else if (gotProgress) onPhase({ phase: 'upload', pct, seconds: Math.round((now - started) / 1000), mb: mbText });
+        else onPhase({ phase: 'busy', seconds: Math.round((now - started) / 1000), mb: mbText });
+      };
+      const markSent = () => { if (!sentAt) { sentAt = Date.now(); pct = 100; report(); } };
+      let watchdog = null;
+      const finish = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(watchdog);
+        fn(arg);
+      };
+      watchdog = setInterval(() => {
+        const now = Date.now();
+        report();
+        if (!sentAt && !gotProgress && now - started > UPLOAD_STALL_MS + RESPONSE_WAIT_MS) {
+          xhr.abort();
+          finish(reject, new Error('Nessuna risposta da ' + serviceName + ' dopo ' + Math.round((UPLOAD_STALL_MS + RESPONSE_WAIT_MS) / 60000) +
+            ' minuti. Riprova con il Wi-Fi o con una foto sola, tenendo l\'app aperta e lo schermo acceso.'));
+        } else if (!sentAt && gotProgress && now - lastProgress > UPLOAD_STALL_MS) {
+          xhr.abort();
+          finish(reject, new Error('L\'invio delle foto a ' + serviceName + ' si è fermato al ' + pct + '% (' + mbText +
+            ' da inviare) e non va avanti da un minuto. È la rete in uscita del telefono: riprova con il Wi-Fi o con una foto sola, tenendo l\'app aperta e lo schermo acceso.'));
+        } else if (sentAt && now - sentAt > RESPONSE_WAIT_MS) {
+          xhr.abort();
+          finish(reject, new Error(serviceName + ' ha ricevuto le foto ma non ha risposto in ' + Math.round(RESPONSE_WAIT_MS / 60000) +
+            ' minuti. Riprova più tardi o con una foto sola.'));
+        }
+      }, 1000);
+      xhr.open('POST', url);
+      Object.entries(headers).forEach(([k, v]) => xhr.setRequestHeader(k, v));
+      xhr.upload.onprogress = (ev) => {
+        gotProgress = true;
+        lastProgress = Date.now();
+        if (ev.lengthComputable && ev.total) {
+          pct = Math.min(100, Math.round(ev.loaded / ev.total * 100));
+          if (ev.loaded >= ev.total) markSent();
+        }
+      };
+      xhr.upload.onload = markSent;
+      xhr.onreadystatechange = () => { if (xhr.readyState >= 2) markSent(); };
+      xhr.onload = () => {
+        let data = null;
+        try { data = JSON.parse(xhr.responseText); } catch (e) { /* risposta non JSON */ }
+        if (xhr.status < 200 || xhr.status >= 300) { finish(reject, new Error(errorText(xhr.status, data))); return; }
+        if (!data) { finish(reject, new Error('Risposta vuota da ' + serviceName + '. Riprova.')); return; }
+        finish(resolve, data);
+      };
+      xhr.onerror = () => {
+        finish(reject, new Error('La connessione con ' + serviceName + ' si è interrotta ' +
+          (sentAt ? 'dopo l\'invio delle foto, mentre aspettavo la risposta' : 'durante l\'invio delle foto (' + pct + '% di ' + mbText + ')') +
+          '. Riprova tenendo l\'app aperta e lo schermo acceso, meglio con il Wi-Fi.' + (navigator.onLine === false ? ' Ora il telefono risulta offline.' : '')));
+      };
+      xhr.send(payload);
+      report();
+    });
   }
 
   // Estrae il JSON anche se il modello lo circonda di ragionamento (<think>) o di ```.
@@ -1248,7 +1297,7 @@
     }
   }
 
-  async function callAnthropic(images, key, model) {
+  async function callAnthropic(images, key, model, onPhase) {
     const data = await postJson(ANTHROPIC_URL, {
       'content-type': 'application/json',
       'x-api-key': key,
@@ -1263,7 +1312,7 @@
           .concat([{ type: 'text', text: PROMPT }])
       }],
       output_config: { format: { type: 'json_schema', schema: SHEET_SCHEMA } }
-    }, 'Anthropic', anthropicError);
+    }, 'Anthropic', anthropicError, onPhase);
     if (data.stop_reason === 'refusal') throw new Error('Claude non ha elaborato queste immagini. Prova con foto diverse.');
     if (data.stop_reason === 'max_tokens') throw new Error('La risposta è stata interrotta perché troppo lunga. Riprova con meno pagine.');
     const block = (data.content || []).find((b) => b.type === 'text');
@@ -1271,23 +1320,19 @@
     return parseJsonLoose(block.text);
   }
 
-  async function callGemini(images, key, model) {
+  async function callGemini(images, key, model, onPhase) {
     const url = GEMINI_BASE + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(key);
+    const generationConfig = { temperature: 0.2, responseMimeType: 'application/json', responseJsonSchema: SHEET_SCHEMA };
+    // I modelli Gemini 3 e successivi ragionano a livello medio di default: "low" basta per trascrivere ed è molto più rapido.
+    if (/^gemini-([3-9]|\d\d)/.test(model)) generationConfig.thinkingConfig = { thinkingLevel: 'low' };
     const body = {
       contents: [{
         role: 'user',
         parts: images.map((data64) => ({ inlineData: { mimeType: 'image/jpeg', data: data64 } })).concat([{ text: PROMPT }])
       }],
-      generationConfig: { temperature: 0.2, responseMimeType: 'application/json', responseJsonSchema: SHEET_SCHEMA }
+      generationConfig
     };
-    let data;
-    try {
-      data = await postJson(url, { 'content-type': 'application/json' }, body, 'Gemini', geminiError);
-    } catch (e) {
-      if (!e.network) throw e;
-      // Se il browser ha bloccato il controllo preliminare (CORS), riprova come richiesta "semplice" (text/plain), che non lo richiede.
-      data = await postJson(url, { 'content-type': 'text/plain;charset=UTF-8' }, body, 'Gemini', geminiError);
-    }
+    const data = await postJson(url, { 'content-type': 'application/json' }, body, 'Gemini', geminiError, onPhase);
     if (data.promptFeedback && data.promptFeedback.blockReason) throw new Error('Gemini ha rifiutato le immagini (' + data.promptFeedback.blockReason + '). Prova con foto diverse.');
     const cand = data.candidates && data.candidates[0];
     if (!cand) throw new Error('Gemini non ha restituito la scheda. Riprova.');
@@ -1439,7 +1484,10 @@
       importFiles.length < P.maxPages ? h('label', { class: 'btn file-btn' + (importBusy ? ' disabled' : '') },
         importFiles.length ? 'Aggiungi un\'altra pagina' : 'Scatta o scegli le foto', fileInp) : null));
 
-    if (importBusy) wrap.appendChild(h('p', { class: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), h('span', { id: 'importStatusText' }, 'Lettura in corso…')));
+    if (importBusy) {
+      wrap.appendChild(h('p', { class: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), h('span', { id: 'importStatusText', 'aria-live': 'polite' }, 'Lettura in corso…')));
+      wrap.appendChild(h('p', { class: 'muted' }, 'Tieni l\'app aperta e lo schermo acceso fino alla fine: iOS sospende le app web in secondo piano.'));
+    }
     if (importError) wrap.appendChild(h('p', { class: 'note warn', role: 'alert' }, importError));
 
     readBtn.addEventListener('click', () => runImport(prov, keyInp.value.trim(), modelCtl.value.trim()));
@@ -1460,20 +1508,24 @@
     importBusy = true;
     importError = '';
     renderSheet();
-    const started = Date.now();
-    let sizeLabel = '';
-    const tick = setInterval(() => {
-      const t = $('importStatusText');
-      if (t) t.textContent = 'Lettura in corso' + sizeLabel + '… ' + Math.round((Date.now() - started) / 1000) + ' s (di solito meno di un minuto)';
-    }, 1000);
+    const svc = prov === 'gemini' ? 'Gemini' : 'Claude';
+    const setStatus = (txt) => { const t = $('importStatusText'); if (t) t.textContent = txt; };
+    const onPhase = (p) => setStatus(
+      p.phase === 'upload' ? 'Invio delle foto: ' + p.pct + '% di ' + p.mb + ' (' + p.seconds + ' s)'
+        : p.phase === 'wait' ? 'Foto inviate (' + p.mb + '). ' + svc + ' sta leggendo la scheda… ' + p.seconds + ' s'
+          : 'Invio delle foto (' + p.mb + ') e lettura in corso… ' + p.seconds + ' s');
+    let wentBackground = false;
+    const onVis = () => { if (document.hidden) wentBackground = true; };
+    document.addEventListener('visibilitychange', onVis);
+    let wakeLock = null;
+    try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) { /* non supportato */ }
     try {
+      setStatus('Preparo le foto…');
       const images = [];
       for (const f of importFiles) images.push(await prepareImage(f.file, P.maxEdge));
-      const mb = images.reduce((a, b) => a + b.length, 0) * 0.75 / 1048576;
-      sizeLabel = ' (' + images.length + (images.length === 1 ? ' foto, ' : ' foto, ') + mb.toFixed(1).replace('.', ',') + ' MB)';
       const data = prov === 'gemini'
-        ? await callGemini(images, key, model || DEFAULT_GEMINI_MODEL)
-        : await callAnthropic(images, key, model || DEFAULT_ANTHROPIC_MODEL);
+        ? await callGemini(images, key, model || DEFAULT_GEMINI_MODEL, onPhase)
+        : await callAnthropic(images, key, model || DEFAULT_ANTHROPIC_MODEL, onPhase);
       const char = fromExtraction(data);
       const notes = str(data.reading_notes, 600);
       clearImportFiles();
@@ -1481,10 +1533,12 @@
       openEdit(char, notes, true);
     } catch (e) {
       importBusy = false;
-      importError = (e && e.message) || String(e);
+      importError = ((e && e.message) || String(e)) + (wentBackground
+        ? ' Nota: durante la lettura l\'app è passata in secondo piano o lo schermo si è spento, e iOS sospende le app web in quel momento.' : '');
       if (sheetMode === 'import') renderSheet();
     } finally {
-      clearInterval(tick);
+      document.removeEventListener('visibilitychange', onVis);
+      try { if (wakeLock) await wakeLock.release(); } catch (e) { /* ignore */ }
     }
   }
 
