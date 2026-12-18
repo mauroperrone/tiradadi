@@ -1054,7 +1054,7 @@
       keyUrlText: 'aistudio.google.com',
       keyNote: ' (Get API key). Il piano gratuito ha limiti giornalieri e Google può usare i dati inviati per migliorare i suoi prodotti.',
       maxPages: 4,
-      maxEdge: 2576
+      maxEdge: 2048
     },
     anthropic: {
       label: 'Anthropic Claude · più preciso, a pagamento',
@@ -1146,7 +1146,7 @@
       ctx.fillStyle = '#fff';
       ctx.fillRect(0, 0, w, hgt);
       ctx.drawImage(img, 0, 0, w, hgt);
-      return cv.toDataURL('image/jpeg', 0.85).split(',')[1];
+      return cv.toDataURL('image/jpeg', 0.82).split(',')[1];
     } finally {
       URL.revokeObjectURL(url);
     }
@@ -1156,14 +1156,18 @@
   async function postJson(url, headers, body, serviceName, errorText) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 180000);
+    const payload = JSON.stringify(body);
     try {
       let res;
       try {
-        res = await fetch(url, { method: 'POST', signal: ctrl.signal, headers, body: JSON.stringify(body) });
+        res = await fetch(url, { method: 'POST', signal: ctrl.signal, headers, body: payload });
       } catch (e) {
         if (e.name === 'AbortError') throw new Error('Nessuna risposta da ' + serviceName + ' dopo 3 minuti. Controlla la connessione e riprova.');
-        throw new Error('Non riesco a contattare ' + serviceName + '. Controlla la connessione. Se la rete funziona, ' + serviceName +
-          ' potrebbe rifiutare le richieste fatte direttamente dal browser: in quel caso usa l\'altro servizio.');
+        const err = new Error('La richiesta a ' + serviceName + ' non è arrivata a destinazione. Tocca «Prova la connessione» qui sopra: ' +
+          'ti dice se il problema è la rete, la chiave o l\'invio delle foto. [Dettaglio tecnico: ' + e.name + ': ' + e.message +
+          ' · ' + (payload.length / 1048576).toFixed(1).replace('.', ',') + ' MB inviati · ' + (navigator.onLine === false ? 'offline' : 'online') + ']');
+        err.network = true;
+        throw err;
       }
       let data = null;
       try { data = await res.json(); } catch (e) { /* risposta non JSON */ }
@@ -1206,6 +1210,44 @@
     return 'Errore Gemini ' + status + (msg ? ': ' + msg : '');
   }
 
+  // Prova minima: chiede l'elenco dei modelli. Distingue rete bloccata, chiave o modello sbagliati e problemi d'invio delle foto.
+  async function testConnection(prov, key, model) {
+    const svc = prov === 'gemini' ? 'Gemini' : 'Anthropic';
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 20000);
+    try {
+      let res;
+      try {
+        res = prov === 'gemini'
+          ? await fetch(GEMINI_BASE.slice(0, -1) + '?pageSize=1000&key=' + encodeURIComponent(key), { signal: ctrl.signal })
+          : await fetch('https://api.anthropic.com/v1/models?limit=20', {
+            signal: ctrl.signal,
+            headers: { 'x-api-key': key, 'anthropic-version': ANTHROPIC_VERSION, 'anthropic-dangerous-direct-browser-access': 'true' }
+          });
+      } catch (e) {
+        return {
+          ok: false,
+          text: 'Il telefono non raggiunge ' + svc + ' nemmeno con una richiesta minima (' + e.name + ': ' + e.message + '). ' +
+            'Il blocco è nella rete o nel dispositivo: prova con l\'altra rete (Wi-Fi o dati), disattiva VPN, DNS filtranti o il blocco contenuti di Safari e riprova.'
+        };
+      }
+      let data = null;
+      try { data = await res.json(); } catch (e) { /* risposta non JSON */ }
+      if (!res.ok) return { ok: false, text: (prov === 'gemini' ? geminiError : anthropicError)(res.status, data) };
+      if (prov === 'gemini') {
+        const names = ((data && data.models) || []).map((m) => String(m.name || '').replace(/^models\//, ''));
+        const wanted = model || DEFAULT_GEMINI_MODEL;
+        if (names.length && !names.includes(wanted)) {
+          const flash = names.filter((n) => /flash/.test(n) && !/tts|image|live|audio|embed/.test(n)).slice(0, 6);
+          return { ok: false, text: 'Connessione e chiave a posto, ma il modello «' + wanted + '» non risulta disponibile per la tua chiave.' + (flash.length ? ' Disponibili: ' + flash.join(', ') + '. Scrivine uno nel campo Modello.' : '') };
+        }
+      }
+      return { ok: true, text: 'Connessione riuscita e chiave valida. Se la lettura fallisce ancora, il problema è nell\'invio delle foto: riprova con una foto sola.' };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function callAnthropic(images, key, model) {
     const data = await postJson(ANTHROPIC_URL, {
       'content-type': 'application/json',
@@ -1230,16 +1272,22 @@
   }
 
   async function callGemini(images, key, model) {
-    const data = await postJson(GEMINI_BASE + encodeURIComponent(model) + ':generateContent', {
-      'content-type': 'application/json',
-      'x-goog-api-key': key
-    }, {
+    const url = GEMINI_BASE + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(key);
+    const body = {
       contents: [{
         role: 'user',
         parts: images.map((data64) => ({ inlineData: { mimeType: 'image/jpeg', data: data64 } })).concat([{ text: PROMPT }])
       }],
       generationConfig: { temperature: 0.2, responseMimeType: 'application/json', responseJsonSchema: SHEET_SCHEMA }
-    }, 'Gemini', geminiError);
+    };
+    let data;
+    try {
+      data = await postJson(url, { 'content-type': 'application/json' }, body, 'Gemini', geminiError);
+    } catch (e) {
+      if (!e.network) throw e;
+      // Se il browser ha bloccato il controllo preliminare (CORS), riprova come richiesta "semplice" (text/plain), che non lo richiede.
+      data = await postJson(url, { 'content-type': 'text/plain;charset=UTF-8' }, body, 'Gemini', geminiError);
+    }
     if (data.promptFeedback && data.promptFeedback.blockReason) throw new Error('Gemini ha rifiutato le immagini (' + data.promptFeedback.blockReason + '). Prova con foto diverse.');
     const cand = data.candidates && data.candidates[0];
     if (!cand) throw new Error('Gemini non ha restituito la scheda. Riprova.');
@@ -1334,6 +1382,23 @@
         ANTHROPIC_MODELS.map(([v, label]) => h('option', { value: v, selected: v === m }, label)));
     }
 
+    const testOut = h('p', { class: 'note', role: 'status', hidden: true });
+    const testBtn = h('button', { class: 'btn small', type: 'button', disabled: importBusy || !online }, 'Prova la connessione');
+    testBtn.addEventListener('click', async () => {
+      const key = keyInp.value.trim();
+      testOut.hidden = false;
+      if (!key) { testOut.className = 'note warn'; testOut.textContent = 'Inserisci prima la chiave.'; return; }
+      testBtn.disabled = true;
+      testBtn.textContent = 'Prova in corso…';
+      testOut.className = 'note';
+      testOut.textContent = 'Contatto ' + (prov === 'gemini' ? 'Gemini' : 'Anthropic') + '…';
+      const r = await testConnection(prov, key, modelCtl.value.trim());
+      testBtn.disabled = false;
+      testBtn.textContent = 'Prova la connessione';
+      testOut.className = r.ok ? 'note' : 'note warn';
+      testOut.textContent = r.text;
+    });
+
     wrap.appendChild(h('h2', { class: 'sec-title' }, 'Importa la scheda da foto'));
     wrap.appendChild(h('p', { class: 'muted' }, 'Fotografa la scheda, anche scritta a mano: una foto per pagina, dritta e ben illuminata. Il modello legge i valori, tu li controlli e salvi. La connessione serve solo per questo passaggio.'));
     if (!online) wrap.appendChild(h('p', { class: 'note warn' }, 'Sei offline: per leggere la foto serve la connessione. I tiri dalla scheda funzionano anche offline.'));
@@ -1350,7 +1415,8 @@
           field('Modello', modelCtl),
           h('p', { class: 'muted' }, 'La chiave resta solo su questo dispositivo e va direttamente al servizio scelto. Si crea su ',
             h('a', { href: P.keyUrl, target: '_blank', rel: 'noopener' }, P.keyUrlText), P.keyNote),
-          savedKey ? h('button', { class: 'btn danger small', type: 'button', onclick: () => { store.set(P.keyStore, ''); renderSheet(); } }, 'Rimuovi la chiave') : null))));
+          savedKey ? h('button', { class: 'btn danger small', type: 'button', onclick: () => { store.set(P.keyStore, ''); renderSheet(); } }, 'Rimuovi la chiave') : null)),
+      testBtn, testOut));
 
     const fileInp = h('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': 'Scatta o scegli le foto della scheda' });
     fileInp.addEventListener('change', () => {
@@ -1395,13 +1461,16 @@
     importError = '';
     renderSheet();
     const started = Date.now();
+    let sizeLabel = '';
     const tick = setInterval(() => {
       const t = $('importStatusText');
-      if (t) t.textContent = 'Lettura in corso… ' + Math.round((Date.now() - started) / 1000) + ' s (di solito meno di un minuto)';
+      if (t) t.textContent = 'Lettura in corso' + sizeLabel + '… ' + Math.round((Date.now() - started) / 1000) + ' s (di solito meno di un minuto)';
     }, 1000);
     try {
       const images = [];
       for (const f of importFiles) images.push(await prepareImage(f.file, P.maxEdge));
+      const mb = images.reduce((a, b) => a + b.length, 0) * 0.75 / 1048576;
+      sizeLabel = ' (' + images.length + (images.length === 1 ? ' foto, ' : ' foto, ') + mb.toFixed(1).replace('.', ',') + ' MB)';
       const data = prov === 'gemini'
         ? await callGemini(images, key, model || DEFAULT_GEMINI_MODEL)
         : await callAnthropic(images, key, model || DEFAULT_ANTHROPIC_MODEL);
